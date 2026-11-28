@@ -103,7 +103,7 @@ jobs:
 
           - Upstream commit: \`${UPSTREAM_COMMIT}\`
 
-          Merge this PR to build and publish the updated Docker image."
+          This PR will merge automatically after the required checks pass."
           else
             gh pr edit "$EXISTING_PR" \
               --repo "$GITHUB_REPOSITORY" \
@@ -112,6 +112,23 @@ jobs:
 
           - Upstream commit: \`${UPSTREAM_COMMIT}\`
 
-          Merge this PR to build and publish the updated Docker image."
+          This PR will merge automatically after the required checks pass."
             echo "Updated existing PR #$EXISTING_PR"
           fi
+
+          PR_NUMBER=$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --head "$BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [[ -z "$PR_NUMBER" ]]; then
+            echo "Could not find the upstream update pull request to enable auto-merge."
+            exit 1
+          fi
+
+          gh pr merge "$PR_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --auto \
+            --squash
