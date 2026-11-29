@@ -2,133 +2,210 @@ name: Check upstream Subsurface release
 
 on:
   schedule:
-    - cron: "* 8 * * *"
+    - cron: "*/5 8 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  actions: read
+  contents: read
+
+concurrency:
+  group: upstream-release-update
+  cancel-in-progress: false
 
 jobs:
   check-upstream:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      UPDATE_BRANCH: upstream-update
 
     steps:
-      - name: Check out repository
+      - name: Check out main
         uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
 
-      - name: Install GitHub CLI
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gh
-
-      - name: Check for upstream release
+      - name: Resolve the published CICD release
+        id: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          RELEASE=$(gh release view \
-            --repo subsurface/nightly-builds \
-            --json tagName,name,publishedAt)
-
+          RELEASE=$(gh release view --repo subsurface/nightly-builds --json tagName,publishedAt)
           TAG=$(jq -r '.tagName' <<< "$RELEASE")
 
-          COMMIT=$(gh api repos/subsurface/subsurface/branches/master \
-            --jq '.commit.sha')
-
-          if [[ -z "$COMMIT" || "$COMMIT" == "null" ]]; then
-            echo "Could not resolve upstream master commit."
-            exit 1
-          fi
-
-          echo "Release: $TAG"
-          echo "Commit: $COMMIT"
-
-          CURRENT=$(grep '^ARG SUBSURFACE_REF=' Dockerfile | cut -d= -f2)
-
-          if [[ "$CURRENT" == "$COMMIT" ]]; then
-            echo "Already tracking the latest upstream commit."
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.([0-9]+)-CICD-release$ ]]; then
+            echo "Skipping release $TAG."
             exit 0
           fi
 
-          sed -i "s|^ARG SUBSURFACE_REF=.*|ARG SUBSURFACE_REF=$COMMIT|" Dockerfile
+          BUILD_NUMBER=${BASH_REMATCH[1]}
+          PUBLISHED_AT=$(jq -er '.publishedAt' <<< "$RELEASE")
 
-          echo "UPSTREAM_RELEASE=$TAG" >> "$GITHUB_ENV"
-          echo "UPSTREAM_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          # Upstream records the build number on branch-for-<source SHA> in nightly-builds.
+          CANDIDATES=$(gh api --method GET repos/subsurface/subsurface/commits \
+            -f sha=master -f until="$PUBLISHED_AT" -F per_page=50 --jq '.[].sha')
+          mapfile -t SHA_BRANCHES < <(sed -nE 's/^([0-9a-f]{40})$/refs\/heads\/branch-for-\1/p' <<< "$CANDIDATES")
+          if (( ${#SHA_BRANCHES[@]} == 0 )); then
+            echo "::error::No upstream source commits found for $TAG."
+            exit 1
+          fi
 
-      - name: Create or update pull request
+          NIGHTLY_REPO=https://github.com/subsurface/nightly-builds.git
+          RELEASE_REFS=$(git ls-remote --refs "$NIGHTLY_REPO" "${SHA_BRANCHES[@]}")
+          if [[ -z "$RELEASE_REFS" ]]; then
+            echo "::error::No upstream build records found for $TAG."
+            exit 1
+          fi
+
+          NIGHTLY_GIT=$(mktemp -d)
+          git init --bare --quiet "$NIGHTLY_GIT"
+          mapfile -t BUILD_RECORDS < <(cut -f1 <<< "$RELEASE_REFS")
+          git -C "$NIGHTLY_GIT" fetch --quiet --no-tags --depth=1 "$NIGHTLY_REPO" "${BUILD_RECORDS[@]}"
+
+          SOURCE_SHA=""
+          while read -r RECORD REF; do
+            NUMBER=$(git -C "$NIGHTLY_GIT" show "$RECORD:latest-subsurface-buildnumber")
+            [[ "$NUMBER" == "$BUILD_NUMBER" ]] || continue
+            if [[ -n "$SOURCE_SHA" ]]; then
+              echo "::error::Multiple upstream source commits match $TAG."
+              exit 1
+            fi
+            SOURCE_SHA=${REF#refs/heads/branch-for-}
+          done <<< "$RELEASE_REFS"
+
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the published source commit for $TAG."
+            exit 1
+          fi
+
+          if [[ $(grep -c '^ARG SUBSURFACE_REF=' Dockerfile) != 1 ]]; then
+            echo "::error::Expected a single SUBSURFACE_REF in Dockerfile."
+            exit 1
+          fi
+          sed -i "s|^ARG SUBSURFACE_REF=.*|ARG SUBSURFACE_REF=$SOURCE_SHA|" Dockerfile
+
+          if git diff --quiet -- Dockerfile; then
+            echo "Already tracking $TAG ($SOURCE_SHA)."
+            exit 0
+          fi
+
+          printf 'tag=%s\nsha=%s\n' "$TAG" "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the release pull request
+        id: pull-request
+        if: steps.release.outputs.sha != ''
         env:
-          # A repository token is needed here because GITHUB_TOKEN-triggered
-          # pushes do not start the pull_request workflow checks.
           GH_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
 
           if [[ -z "$GH_TOKEN" ]]; then
-            echo "Missing UPSTREAM_PR_TOKEN secret. Add a token with contents:write and pull-requests:write permissions."
+            echo "::error::UPSTREAM_PR_TOKEN is required to push the release branch and open the PR."
             exit 1
           fi
 
-          if git diff --quiet -- Dockerfile; then
-            echo "No Dockerfile changes to propose."
-            exit 0
-          fi
-
-          # Keep one long-lived PR branch so each run updates the same PR.
-          BRANCH="upstream-update"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git checkout -B "$BRANCH"
+          BASE_SHA=$(git rev-parse HEAD)
           git add Dockerfile
-          git commit -m "chore: update Subsurface to ${UPSTREAM_RELEASE}"
-          git push --force origin "$BRANCH"
+          TREE=$(git write-tree)
 
-          EXISTING_PR=$(gh pr list \
-            --repo "$GITHUB_REPOSITORY" \
-            --head "$BRANCH" \
-            --state open \
-            --json number \
-            --jq '.[0].number // empty')
+          PR=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$UPDATE_BRANCH" \
+            --jq '.[0] // empty')
+          PR_NUMBER=$(jq -r '.number // empty' <<< "$PR")
 
-          if [[ -z "$EXISTING_PR" ]]; then
-            gh pr create \
-              --repo "$GITHUB_REPOSITORY" \
-              --base main \
-              --head "$BRANCH" \
-              --title "Update Subsurface to ${UPSTREAM_RELEASE}" \
-              --body "Updates the Docker image to upstream Subsurface release ${UPSTREAM_RELEASE}.
+          gh auth setup-git --hostname github.com
+          REMOTE_HEAD=$(git ls-remote --heads origin "refs/heads/$UPDATE_BRANCH" | cut -f1)
+          HEAD_SHA=""
 
-          - Upstream commit: \`${UPSTREAM_COMMIT}\`
-
-          This PR will merge automatically after the required checks pass."
-          else
-            gh pr edit "$EXISTING_PR" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Update Subsurface to ${UPSTREAM_RELEASE}" \
-              --body "Updates the Docker image to upstream Subsurface release ${UPSTREAM_RELEASE}.
-
-          - Upstream commit: \`${UPSTREAM_COMMIT}\`
-
-          This PR will merge automatically after the required checks pass."
-            echo "Updated existing PR #$EXISTING_PR"
+          if [[ -n "$PR_NUMBER" ]]; then
+            TOKEN_USER=$(gh api user --jq '.login')
+            if ! jq -e --arg user "$TOKEN_USER" '.user.login == $user and (.draft | not)' <<< "$PR" >/dev/null; then
+              echo "::error::PR #$PR_NUMBER is a draft or was opened by a different account."
+              exit 1
+            fi
+            if jq -e '.auto_merge != null' <<< "$PR" >/dev/null; then
+              gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --disable-auto
+            fi
+            git fetch --no-tags --depth=2 origin "$UPDATE_BRANCH"
+            if [[ $(git rev-parse FETCH_HEAD) == "$REMOTE_HEAD" &&
+                  $(git show -s --format=%P "$REMOTE_HEAD") == "$BASE_SHA" &&
+                  $(git show -s --format=%T "$REMOTE_HEAD") == "$TREE" ]]; then
+              HEAD_SHA=$REMOTE_HEAD
+            fi
           fi
 
-          PR_NUMBER=$(gh pr list \
-            --repo "$GITHUB_REPOSITORY" \
-            --head "$BRANCH" \
-            --state open \
-            --json number \
-            --jq '.[0].number // empty')
+          TITLE="Update Subsurface to $RELEASE_TAG"
+          printf -v BODY 'Updates the Docker image to upstream Subsurface release %s.\n\n- Upstream commit: `%s`\n\nThis PR merges automatically after its Docker build succeeds.' "$RELEASE_TAG" "$RELEASE_SHA"
+
+          if [[ -z "$HEAD_SHA" ]]; then
+            HEAD_SHA=$(git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$TREE" -p "$BASE_SHA" -m "chore: update Subsurface to $RELEASE_TAG")
+            git push --force-with-lease="refs/heads/$UPDATE_BRANCH:$REMOTE_HEAD" \
+              origin "$HEAD_SHA:refs/heads/$UPDATE_BRANCH"
+          fi
 
           if [[ -z "$PR_NUMBER" ]]; then
-            echo "Could not find the upstream update pull request to enable auto-merge."
+            PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$UPDATE_BRANCH" \
+              --title "$TITLE" --body "$BODY")
+            PR_NUMBER=${PR_URL##*/}
+          elif ! jq -e --arg title "$TITLE" --arg body "$BODY" '.title == $title and .body == $body' <<< "$PR" >/dev/null; then
+            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
+
+          printf 'number=%s\nsha=%s\nbase=%s\n' "$PR_NUMBER" "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the release pull request's Docker build
+        if: steps.pull-request.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pull-request.outputs.number }}
+          HEAD_SHA: ${{ steps.pull-request.outputs.sha }}
+          BASE_SHA: ${{ steps.pull-request.outputs.base }}
+        run: |
+          set -euo pipefail
+
+          for attempt in {1..120}; do
+            RUNS=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/docker-publish.yml/runs" \
+              -f event=pull_request -f branch="$UPDATE_BRANCH" -f head_sha="$HEAD_SHA")
+            RUN=$(jq -r --argjson pr "$PR_NUMBER" --arg base "$BASE_SHA" '
+              .workflow_runs | map(select(any(.pull_requests[]; .number == $pr and .base.sha == $base)))
+              | first | .conclusion // empty
+            ' <<< "$RUNS")
+
+            case "$RUN" in
+              success) exit 0 ;;
+              "") sleep 15 ;;
+              *) echo "::error::Docker build for PR #$PR_NUMBER finished with $RUN."; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for PR #$PR_NUMBER's Docker build."
+          exit 1
+
+      - name: Squash merge the tested CICD release
+        if: steps.pull-request.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          PR_NUMBER: ${{ steps.pull-request.outputs.number }}
+          HEAD_SHA: ${{ steps.pull-request.outputs.sha }}
+          BASE_SHA: ${{ steps.pull-request.outputs.base }}
+        run: |
+          set -euo pipefail
+
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$UPDATE_BRANCH" --arg base "$BASE_SHA" '
+            .state == "open" and (.draft | not) and .base.ref == "main" and .base.sha == $base
+            and .head.ref == $branch and .head.repo.full_name == $repo
+          ' <<< "$PR" >/dev/null; then
+            echo "::error::PR #$PR_NUMBER changed since its build. Leaving it open."
             exit 1
           fi
 
-          gh pr merge "$PR_NUMBER" \
-            --repo "$GITHUB_REPOSITORY" \
-            --auto \
-            --squash
+          # The repository admin bypass applies only here, after this exact PR head passes CI.
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --admin --squash --match-head-commit "$HEAD_SHA"
