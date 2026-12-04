@@ -57,7 +57,7 @@ ENV LC_ALL=C.UTF-8
 WORKDIR /src
 
 ARG SUBSURFACE_REPO=https://github.com/subsurface/subsurface.git
-ARG SUBSURFACE_REF=ad0094b7557d39e4b2ce0ae0082dfc32f812e6ad
+ARG SUBSURFACE_REF=01ecbb3f6bf1e41cebcb717f4aa54217ad8e2f05
 
 RUN git init /src/subsurface && \
   git -C /src/subsurface remote add origin "${SUBSURFACE_REPO}" && \
