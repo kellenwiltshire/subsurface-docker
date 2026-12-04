@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          TAG=$(git log -1 --format=%s | sed -nE 's/^Update Subsurface to (v[0-9]+\.[0-9]+\.[0-9]+-CICD-release)( \(#[0-9]+\))?$/\1/p')
+          TAG=$(git log -1 --format=%s | sed -nE 's/^Update Subsurface to (v[0-9]+\.[0-9]+\.[0-9]+)-CICD-release( \(#[0-9]+\))?$/\1/p')
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
